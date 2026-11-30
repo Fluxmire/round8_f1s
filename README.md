@@ -33,19 +33,26 @@ bottleneck-earbud/plover-gate.
 `miner404/patch.py` and the SEARCH/REPLACE edit format come from kaito0311/3d-gen-sub (MIT License, see `NOTICE.md`).
 
 The step schedule (one lineage, gpt-6-astra on steps 2, 5 and 7, a detail line on the late steps) follows the public
-round-7 submission Olauge-Secret/whimbrel-carr-dub; it is reimplemented here, no file of it is copied.
+round-7 submission Olauge-Secret/whimbrel-carr-dub; it is reimplemented here, no file of it is copied. The two-candidate
+steps and the Terra gate are our own.
 
 ## Changes from forge3d-4@646cfce6
-- **One lineage, thirteen judged steps** (`versions.py`): the merged best draft is rewritten through all thirteen steps,
-  each rewrite kept only if the gate prefers it; the last two steps are search/replace patches. Step 1 runs on Sol xhigh.
-- **Detail line on steps 6-13** (`prompts.DETAIL_NUDGE`, `Step.nudge`): each of these rewrites first compares the photo with
+- **One lineage, eight judged steps** (`versions.py`): the merged best draft is rewritten through eight steps, each rewrite
+  kept only if the gate prefers it. Step 1 runs on Sol xhigh.
+- **Two candidates on the Sol steps 1, 3, 4, 6 and 8**: two rewrites of the same module (on step 1 one with the materials
+  focus, one with the shape focus); each is gated against the parent, and the passing child with the largest gate gap is
+  kept. When the rest of the chain would not fit the budget, `fit_rest` drops second candidates from the last step back.
+- **Step gate on gpt-6.1-terra medium** (`pipeline.GATE_MODEL`), keeping a child when its mean penalty gap is at least -0.4
+  (`GATE_DRAW`): the same two judge questions (left view parent first, right view child first) at ~40% of a Sol gate's credits.
+- **Detail line on steps 6-8** (`prompts.DETAIL_NUDGE`, `Step.nudge`): each of these rewrites first compares the photo with
   the current model for small visible details the model omits or renders too simply, adds or sharpens the most noticeable,
   and leaves shape, proportions, pose and colours alone.
 - **gpt-6-astra high on steps 2, 5 and 7** (Sol xhigh as fallback), Sol max on step 6. The budget planner (`fit_rest`) moves
-  Astra steps to Sol xhigh, the last one first, whenever the rest of the chain would not fit.
+  Astra steps to Sol xhigh, the last one first, whenever the rest of the chain would not fit; this comes before dropping any
+  second candidate or lowering any effort.
 - **Gate notes on every step** (`info=('gate',)`), `keep_dark=True` (a part that looks dark in the grid is not lightened),
   draft critique on Sol high.
-- **Budget**: `SAFETY` 0.03; no credits held back for an end stage; step gate on Sol medium / 4,096 output tokens. Each call
+- **Budget**: `SAFETY` 0.03; no credits held back for an end stage; step gate on Terra medium / 4,096 output tokens. Each call
   is admitted against its full worst case, a call the budget guard refuses is skipped instead of failing the prompt, and an
   unusable provider reply is counted as a spent call at its worst case.
 - **`miner404/powsafe.py`**: `-x ** 2` (a SyntaxError in JavaScript) is rewritten as `-(x ** 2)` before the module is
@@ -54,8 +61,8 @@ round-7 submission Olauge-Secret/whimbrel-carr-dub; it is reimplemented here, no
 - **Uniform scale only**: a module whose main group is scaled unevenly is sent back for repair (then made uniform), and the
   final module is made uniform.
 
-In the code but switched off (one line each): a named-defect patch on the last step (add `'named'` to its `info`), a
+In the code but switched off (one line each): a named-defect patch step (add `'named'` to its `info`), a
 rejected-change note (`REJECTED_KEPT`), a shrink guard (`SHRINK_FLOOR`), a rejection-streak cap (`STREAK_CAP`).
 
 The pipeline writes no geometry, pose, scale, colour, material or light itself: every change acts on what the model is
-asked to write or on which of the model's modules is kept. Models: gpt-6.1-sol and gpt-6-astra (both on `pricing.json`).
+asked to write or on which of the model's modules is kept. Models: gpt-6.1-sol, gpt-6-astra and gpt-6.1-terra (all on `pricing.json`).

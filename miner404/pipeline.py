@@ -51,7 +51,9 @@ PICK_ID = 9700
 CRITIQUE_ID = 9400
 NAMED_ID = 9500  # the named-defect critique before a patch step (+ 10 * step + lineage)
 JUDGE_MAX_OUTPUT = 4096
-JUDGE_DRAW = 0.7
+JUDGE_DRAW = 0.7  # the earlier Sol gate threshold (the gate now uses GATE_MODEL / GATE_DRAW)
+GATE_MODEL = "gpt-6.1-terra"  # the step gate on Terra medium: as accurate as a Sol gate in our tests, at ~40% of the credits
+GATE_DRAW = 0.4  # keep the child when the mean gap >= -0.4
 CRITIQUE_EFFORT = "high"  # the draft critique that names the base draft and each draft's strengths
 CRITIQUE_MAX_OUTPUT = 16384
 CHECK_SEVERITY = 5
@@ -664,11 +666,10 @@ class Pipeline:
         ratio = min(1.0, max(PATCH_FLOOR, sum(self.patch_ratios) / len(self.patch_ratios))) if self.patch_ratios else PATCH_PRIOR
         usable = CREDIT_LIMIT * (1 - SAFETY) - self.end_reserve
         text = int(len(self.instructions) + chars + len(prompts.REWRITE_PATCH) + 400)
-        judge = worst_case(SOL, 4000, 9, SELECT_MAX_OUTPUT)
+        judge = worst_case(GATE_MODEL, 4000, 9, SELECT_MAX_OUTPUT)
         named = full_worst(SOL, len(prompts.NAMED_SYSTEM) + len(prompts.NAMED_USER), 7, NAMED_MAX_OUTPUT)
 
-        def rewrite_cost(step: Step) -> float:
-            model, effort = step.rewrites[0]
+        def rewrite_cost(step: Step, model: str, effort: str) -> float:
             reasoning, other = ROUND_COST.get((model, effort), ROUND_COST[(SOL, "xhigh")])
             weights = PRICING["models"][model]
             return (weights["input_credits_per_token"] * (other + size)
@@ -682,18 +683,18 @@ class Pipeline:
                     continue
                 for lineage in range(active if k < before else 1):
                     one = replace(step, rewrites=(step.alt,)) if lineage and step.alt else step
-                    model, effort = one.rewrites[0]
                     if step.patch and "named" in step.info:  # the critique call before the patch
                         if spent + named > usable:
                             return False
                         spent += NAMED_CALL_CREDITS
-                    cap = self.astra_cap if model == ASTRA else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT)
-                    if spent + worst_case(model, text, 7, cap) > usable:
-                        return False
-                    spent += rewrite_cost(one)
-                    if spent + 2 * judge > usable:
-                        return False
-                    spent += 2 * SELECT_CALL_CREDITS
+                    for model, effort in one.rewrites:  # a wide step has several rewrites, each with its own gate
+                        cap = self.astra_cap if model == ASTRA else EFFORT_MAX_OUTPUT.get(effort, GENERATE_MAX_OUTPUT)
+                        if spent + worst_case(model, text, 7, cap) > usable:
+                            return False
+                        spent += rewrite_cost(one, model, effort)
+                        if spent + 2 * judge > usable:
+                            return False
+                        spent += 2 * GATE_CALL_CREDITS
                 if k + 1 == before:
                     spent += 2 * PICK_CALL_CREDITS
             return True
@@ -701,12 +702,15 @@ class Pipeline:
         xhigh = [i for i in range(len(rest) - 1, -1, -1) if rest[i].rewrites and rest[i].rewrites[0] == (SOL, "xhigh")]
         astra = [i for i in range(len(rest) - 1, -1, -1) if rest[i].rewrites and rest[i].rewrites[0][0] == ASTRA]
         lowered = len(xhigh) // 2
-        moves = ([("high", i) for i in xhigh[:lowered]]
-                 + [("xhigh", i) for i in astra] + [("high", i) for i in xhigh[lowered:]])
+        wide = [i for i in range(len(rest) - 1, -1, -1) if len(rest[i].rewrites) > 1]
+        # Astra steps move to Sol first (in our tests they won as often as Sol steps at ~2x the credits), then the second
+        # candidates go from the last step back, then late xhigh steps drop to high
+        moves = ([("xhigh", i) for i in astra] + [("narrow", i) for i in wide] + [("high", i) for i in xhigh[:lowered]]
+                 + [("high", i) for i in xhigh[lowered:]])
         for kind, i in moves:
             if fits():
                 break
-            rest[i] = replace(rest[i], rewrites=((SOL, kind),))
+            rest[i] = replace(rest[i], rewrites=rest[i].rewrites[:1] if kind == "narrow" else ((SOL, kind),))
         return rest
 
     def draft_notes_each(self, pool: ThreadPoolExecutor, by: dict[str, Candidate], chosen: list[str], offset: int) -> dict[str, dict]:
@@ -734,7 +738,7 @@ class Pipeline:
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
         asks = ((parent.shots[0], child.shots[0], "slightly left of the front", True),
                 (child.shots[1], parent.shots[1], "slightly right of the front", False))
-        calls = [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
+        calls = [Call(request_id + offset, GATE_MODEL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
             {"type": "input_text", "text": "3D model 2:"}, image(second),
@@ -750,7 +754,8 @@ class Pipeline:
                 continue
             gaps.append(one - two if parent_first else two - one)
             notes.append((f"from {angle}", parent_first, str(answer.get("issues", ""))))
-        kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
+        self.last_gap = sum(gaps) / len(gaps) if gaps else float("-inf")  # a wide step keeps its best-gap child
+        kept = bool(gaps) and self.last_gap >= -GATE_DRAW
         self.gate_notes = gate_notes(notes, kept)
         (child if kept else parent).gate_notes = self.gate_notes  # the notes stay with their lineage
         return kept
@@ -1081,9 +1086,9 @@ class Pipeline:
         for position, parent in enumerate(survivors):
             if not step.patch and capped(parent):
                 continue  # two children of this module were rejected in a row; no further generic rewrite of it
-            focus = step.focus[position % len(step.focus)] if step.focus else ""
             rewrites = (step.alt,) if position and step.alt else step.rewrites
             for number, (model, effort) in enumerate(rewrites):
+                focus = step.focus[(position + number) % len(step.focus)] if step.focus else ""  # a wide step's 2nd child takes the next focus
                 request_id = REWRITE_BASE * (index + 1) + 10 * position + number
                 extra = parent.gate_notes if "gate" in step.info else ""
                 if REJECTED_KEPT and parent.rejected:  # (off by default): what the last rejected rewrites of this module changed
@@ -1117,17 +1122,26 @@ class Pipeline:
             if child is not None:
                 child.parent = survivors[owner]
         kept = list(survivors)
-        for owner, child in zip(owners, children, strict=True):
+        best: dict[int, float] = {}  # on a wide step the kept child with the largest gate gap wins
+        judged = []
+        for position, (owner, child) in enumerate(zip(owners, children, strict=True)):
             if child is not None:
-                if self.judge_pick(pool, survivors[owner], child, select_id + 2 * owner, index):
-                    kept[owner] = child  # a kept child starts with streak 0
+                # gate ids: one child per owner keeps the usual ids; a wide step's further children get their own
+                gate_id = select_id + 2 * owner if position == owners.index(owner) else select_id + 2 * position
+                self.last_gap = 0.0
+                if self.judge_pick(pool, survivors[owner], child, gate_id, index):
+                    if owner not in best or self.last_gap > best[owner]:
+                        kept[owner] = child  # a kept child starts with streak 0
+                        best[owner] = self.last_gap
                 else:
                     survivors[owner].streak += 1
                     said = change_list(index, child.notes)
                     if said:
                         survivors[owner].rejected.append(said)  # a kept child starts with an empty list
-                self.history.append((index, child.notes, kept[owner] is child))
-                self.changes.append((index, code_changes(survivors[owner].raw, child.raw), kept[owner] is child))
+                judged.append((owner, child))
+        for owner, child in judged:
+            self.history.append((index, child.notes, kept[owner] is child))
+            self.changes.append((index, code_changes(survivors[owner].raw, child.raw), kept[owner] is child))
         return kept
 
     def pick4(self, pool: ThreadPoolExecutor, lineages: list[Candidate]) -> Candidate:
@@ -1183,6 +1197,7 @@ def run(image: bytes, seed: int, calls: ModelCalls, renderer: Renderer, plan: St
 
 ROUND_COST = {("gpt-6-astra", "high"): (494, 10313), ("gpt-6.1-sol", "xhigh"): (10712, 9125), ("gpt-6.1-sol", "high"): (748, 9575)}
 SELECT_CALL_CREDITS = 15731
+GATE_CALL_CREDITS = 6600  # planning cost of one Terra gate call (SELECT_CALL_CREDITS scaled by the measured Terra/Sol ratio)
 PICK_CALL_CREDITS = 40000  # sheet4: 9 images, Sol medium
 SHEET_VIEWS = ("slightly left of the front", "slightly right of the front", "the front, from slightly below",
                "the front, from slightly above")
